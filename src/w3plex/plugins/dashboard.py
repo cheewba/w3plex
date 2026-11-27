@@ -640,7 +640,7 @@ class DashboardManager:
     """Singleton manager for the dashboard system.
 
     Manages the Rich Live instance and the hierarchy of dashboard levels.
-    Only one Live can be active in the terminal at a time.
+    Uses one Live display for all dashboard pages.
     """
 
     def __init__(self) -> None:
@@ -955,13 +955,6 @@ class DashboardManager:
         async with self._lock:
             if self._running:
                 return
-
-            if self._console._live is not None:
-                try:
-                    self._console._live.stop()
-                except Exception:
-                    pass
-                self._console._live = None
 
             self._running = True
             self._quit_requested = False
