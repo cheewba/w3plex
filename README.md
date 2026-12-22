@@ -297,6 +297,79 @@ Runner cleanup closes configured objects with a `close()` method. A generator
 initializer can yield a resource and release it in `finally`; both sync and async
 generators are supported. Cleanup also runs if initialization or execution fails.
 
+## Use configuration as a library
+
+Use `build_config` when your application defines its own root keys. For example,
+this `project.yaml` creates a namespace without connecting a chain or starting
+an application.
+
+```yaml
+selected: $chains.example
+chains:
+  example: {name: local}
+applications:
+  demo: {__init__: types:SimpleNamespace, network: $selected}
+```
+
+```python
+from contextlib import AsyncExitStack
+
+from w3plex.config import build_config, iter_config_readers, load_config
+from w3plex.utils.loader import using_file_opener
+
+async def run(filename, open_text, open_reader, check_reader, check_yaml):
+    cfg = load_config(
+        filename, opener=open_text, environment={},
+        strict_items=True, validate_source=check_yaml,
+    )
+    for reader in iter_config_readers(cfg, filename):
+        check_reader(reader)
+
+    async with AsyncExitStack() as owner:
+        with using_file_opener(open_reader):
+            tree = await build_config(cfg, filename, owner=owner)
+        assert tree.applications.demo.network is tree.chains.example
+```
+
+`load_config` reads the root and every include through the same text opener.
+It runs no configured factories. An empty environment disables expansion.
+The optional `check_yaml(path, node)` callback receives a `Path` and the composed
+ruamel YAML node after expansion, before merges, includes or scalar conversion.
+Inspect tags, keys, scalar text and nesting there. Raise to reject a document.
+`strict_items=True` rejects missing keys in nested selections too. By default,
+missing selections are skipped.
+
+Before building, consume any settings owned by your application.
+`iter_config_readers` yields a `ConfigReader` with the initializer, declaring
+YAML `source`, absolute input `path` and dotted `config_path` for each built-in
+`FileLoader`, `accounts_loader` or `wallets_loader` declaration. It requires
+literal paths for inspection and skips captured byte references. Paths are
+relative to the declaring file even when the input only exists as a snapshot.
+Ordinary strings stay unchanged.
+
+Only build trusted configuration. Explicit constructors run installed Python code.
+The host checks paths and authorizes reads. Its scoped opener returns a
+`PlainFile` or a protected byte reference and remains bound to deferred readers.
+The tree registers cleanup on the caller's stack before running factories.
+Keep the stack open while using the tree. Closing it also joins cleanup after
+failed or cancelled construction and reports cleanup errors.
+
+For framework YAML, use `Runner` to configure chains, applications and log sinks.
+
+```python
+from w3plex.config import load_config
+from w3plex.runner import Runner
+
+async def run_framework(filename):
+    cfg = load_config(filename, opener=open, environment={})
+    runner = Runner()
+    try:
+        await runner.init(cfg, str(filename))
+        await runner.tree.applications.hello()
+    finally:
+        await runner.finalize()
+```
+
 ## Shell and dashboards
 
 `w3plex shell` opens a Python REPL with `apps`, `chains`, `cfg` (raw config), and

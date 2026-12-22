@@ -4,9 +4,11 @@ import asyncio
 import os
 import re
 from collections import defaultdict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from inspect import getattr_static, isasyncgen, isawaitable, isclass, isgenerator
+from pathlib import Path
 from typing import (
     Any,
     cast,
@@ -23,15 +25,22 @@ from ..constants import (
     VARS_COLLECTION,
 )
 from ..exceptions import ConfigError
+from ..security import ISecretRef
 from ..utils import AttrDict, as_future, get_context, get_scope, load_path
 from ..utils.loader import get_file_opener, using_file_opener
 
-__all__ = ["ConfigTree", "Lazy", "config_loader"]
+__all__ = [
+    "ConfigReader",
+    "ConfigTree",
+    "Lazy",
+    "build_config",
+    "config_loader",
+    "iter_config_readers",
+]
 
 type NodeConfig = dict[str, Any]
 type NodeFactoryOutput[R] = R | Awaitable[R]
 type NodeFactory[R] = Callable[[Any, str], NodeFactoryOutput[R]]
-type InitFactory[R] = Callable[..., NodeFactoryOutput[R]] | type[R]
 
 COLLECTIONS = (("chains", Chain),)
 
@@ -48,6 +57,61 @@ APPLICATIONS_CFG_RE = re.compile(
 ACTION_CONFIG_RE = re.compile(_app_re + r"\." + ACTIONS_CFG_KEY + r"\.([^.]+)$")
 
 empty = object()
+
+_READERS = (
+    "w3plex.utils.loader:FileLoader",
+    "w3plex.utils.loader:accounts_loader",
+    "w3plex.utils.loader:wallets_loader",
+)
+
+
+@dataclass(frozen=True)
+class ConfigReader:
+    """A declared reader and its source-relative input, before any file access."""
+
+    initializer: str
+    source: Path
+    path: Path
+    config_path: str
+
+
+def _reader(cfg, source, path) -> ConfigReader | None:
+    initializer = cfg.get(IMPORT_KEY)
+    if initializer not in _READERS:
+        return None
+    file = cfg.get("file")
+    if isinstance(file, ISecretRef):
+        return None
+    if not isinstance(file, (str, Path)) or str(file).startswith("$"):
+        raise ConfigError(f"{path}: expected a literal reader path")
+    source = Path(source)
+    return ConfigReader(initializer, source, source.parent / file, path)
+
+
+def iter_config_readers(cfg: dict, filename: str | Path) -> Iterator[ConfigReader]:
+    """List literal built-in reader paths without importing constructors.
+
+    Reject dynamic paths that cannot be checked before construction. Already
+    captured byte references need no path and are omitted.
+    """
+    seen = set()
+
+    def visit(value, source, parts):
+        if not isinstance(value, (dict, list)) or id(value) in seen:
+            return
+        seen.add(id(value))
+        source = getattr(value, "__include_path__", source)
+        if isinstance(value, dict):
+            file_source = getattr(value, "__file_source__", source)
+            if parts and (reader := _reader(value, file_source, ".".join(parts))):
+                yield reader
+            children = value.items()
+        else:
+            children = enumerate(value)
+        for key, child in children:
+            yield from visit(child, source, (*parts, str(key)))
+
+    yield from visit(cfg, Path(filename).absolute(), ())
 
 
 def _get_close(node):
@@ -91,33 +155,9 @@ class SkipNode(Exception):
     pass
 
 
-class _Resolver:
-    def __init__(self) -> None:
-        self._idx = {}
-        self._later = defaultdict(list)
-
-    def register(self, key, value):
-        """Save a value and call the callbacks waiting for its key."""
-        self._idx[key] = value
-        for callback in self._later.pop(key, []):
-            callback(value)
-
-    def resolve_once_ready(self, value, callback):
-        """Call the callback now and return True, or queue it and return False."""
-        if value in self._idx:
-            callback(self._idx[value])
-            return True
-
-        self._later[value].append(callback)
-        return False
-
-    def get_unresolved(self) -> list[str]:
-        """Return the keys that still have waiting callbacks."""
-        return list(self._later.keys())
-
-
 class _ConfigLoader:
-    def __init__(self) -> None:
+    def __init__(self, *, core: bool = False) -> None:
+        self.core = core
         self._filters: list[
             tuple[
                 Callable[[Any, str], bool],
@@ -128,7 +168,7 @@ class _ConfigLoader:
 
     def clone(self) -> _ConfigLoader:
         """Copy the node registrations into a separate loader."""
-        loader = _ConfigLoader()
+        loader = _ConfigLoader(core=self.core)
         loader._filters = self._filters.copy()
         return loader
 
@@ -206,11 +246,11 @@ class _ConfigLoader:
 
     async def _populate(self, target: ConfigTree, cfg: dict, cfg_path: str) -> None:
         collections = defaultdict(AttrDict)
-        memo: dict[tuple[str, ...], Any] = {}
-        active: set[tuple[str, ...]] = set()
+        memo = {}
+        active = set()
         resources = target._resources
         owned: set[int] = set()
-        root_dir = os.path.dirname(os.path.abspath(cfg_path))
+        root = os.path.abspath(cfg_path)
 
         async def own(node):
             if isgenerator(node):
@@ -234,7 +274,9 @@ class _ConfigLoader:
             parts = tuple(name.split("."))
             current = cfg
             prefix: tuple[str, ...] = ()
+            source = root
             for part in parts:
+                source = getattr(current, "__include_path__", source)
                 try:
                     if isinstance(current, dict):
                         current = current[part]
@@ -246,37 +288,34 @@ class _ConfigLoader:
                 except (KeyError, IndexError, ValueError):
                     break
             else:
-                return await parse(current, parts, base_dir(parts))
+                return await parse(current, parts, source)
             if not prefix:
                 raise ConfigError(f"Can't resolve config item: {name}")
-            resolved = await parse(current, prefix, base_dir(prefix))
+            resolved = await parse(current, prefix, source)
             return _resolve_segments(resolved, parts[len(prefix) :], name)
 
-        def base_dir(parts):
-            current = cfg
-            directory = root_dir
-            for part in parts:
-                if included := getattr(current, "__include_path__", None):
-                    directory = os.path.dirname(included)
-                current = (
-                    current[int(part)] if isinstance(current, list) else current[part]
-                )
-            return directory
-
-        async def parse(value, parts, directory):
-            if parts in memo:
-                return memo[parts]
+        async def parse(value, parts, source):
+            # Framework dispatch depends on the path. Core YAML aliases share a node.
+            identity = (
+                id(value) if self.core and isinstance(value, (dict, list)) else parts
+            )
+            if identity in memo:
+                return memo[identity]
             path = ".".join(parts)
-            if parts in active:
+            if identity in active:
                 raise ConfigError(f"Circular config reference: {path}")
-            active.add(parts)
+            active.add(identity)
             try:
-                if included := getattr(value, "__include_path__", None):
-                    directory = os.path.dirname(included)
+                source = getattr(value, "__include_path__", source)
+                directory = os.path.dirname(source)
                 if isinstance(value, dict):
                     parsed = AttrDict()
                     for key, child in value.items():
-                        parsed[key] = await parse(child, (*parts, str(key)), directory)
+                        parsed[key] = await parse(child, (*parts, str(key)), source)
+                    if self.core and parts:
+                        file_source = getattr(value, "__file_source__", source)
+                        if reader := _reader(parsed, file_source, path):
+                            parsed["file"] = str(reader.path)
                     value = (
                         await self.get_node(parsed, path, collections, directory, own)
                         if parts
@@ -284,7 +323,7 @@ class _ConfigLoader:
                     )
                 elif isinstance(value, list):
                     value = [
-                        await parse(child, (*parts, str(i)), directory)
+                        await parse(child, (*parts, str(i)), source)
                         for i, child in enumerate(value)
                     ]
                     value = await self.get_node(
@@ -294,15 +333,18 @@ class _ConfigLoader:
                     if match := ENTITY_RE.fullmatch(value):
                         value = await reference(match.group(1))
                     elif LAZY_ITEM_RE.fullmatch(value):
-                        value = LazyVar(value, path)
-                    else:
+                        value = LazyVar(value, path, loader=self)
+                    elif not self.core:
                         value = validate_relative_path(value, directory)
-                memo[parts] = value
+                memo[identity] = value
                 return value
             finally:
-                active.remove(parts)
+                active.remove(identity)
 
-        tree = await parse(cfg, (), root_dir)
+        tree = await parse(cfg, (), root)
+        task = asyncio.current_task()
+        if self.core and task is not None and task.cancelling():
+            raise asyncio.CancelledError
         target.update(cast(dict[str, Any], tree))
         target._collections = collections
         target._loaded = True
@@ -382,6 +424,39 @@ def _entity_filter(cfg: Any, path: str) -> bool:
     return isinstance(cfg, dict) and IMPORT_KEY in cfg
 
 
+async def build_config(
+    cfg: dict[str, Any], filename: str | Path, *, owner: AsyncExitStack
+) -> ConfigTree:
+    """Build trusted configuration without framework handlers.
+
+    The caller's stack retains cleanup even if construction is cancelled.
+    Readers inherit the current file opener, including deferred readers.
+    """
+    loader = _ConfigLoader(core=True)
+
+    @loader.add_node(_entity_filter)
+    def construct(cfg, path):
+        kwargs = dict(cfg)
+        name = kwargs.pop(IMPORT_KEY)
+        return _initializer(name)(**kwargs)
+
+    @loader.add_node(_lazy_filter)
+    def defer(cfg, path):
+        return Lazy(cfg, path, loader=loader)
+
+    tree = ConfigTree()
+    owner.push_async_callback(tree.close)
+    await populate_config_tree(tree, cfg, os.fspath(filename), loader=loader)
+    return tree
+
+
+def _initializer(name):
+    init = load_path(name)
+    if not callable(init):
+        raise ConfigError(f"Config initializer '{name}' is not callable")
+    return init
+
+
 def _get_entity_collection(entity: Any) -> str:
     for collection, cls in COLLECTIONS:
         if isinstance(entity, cls):
@@ -394,7 +469,7 @@ async def entity_factory(cfg: NodeConfig, path: str) -> NodeFactoryOutput:
     """Create a configured object, or delay it if it needs Lazy values."""
     conf = dict(cfg)  # create a copy to modify it
     init_path = conf.pop(IMPORT_KEY)
-    init = load_path(init_path)
+    init = _initializer(init_path)
 
     if isinstance(init, Application):
         # for application there's another protocol
@@ -402,17 +477,9 @@ async def entity_factory(cfg: NodeConfig, path: str) -> NodeFactoryOutput:
 
     if isclass(init) and issubclass(init, Chain):
         return await load_chain(conf, path, init)
-    if (
-        len([val for val in cfg.values() if isinstance(val, Lazy) and not val.as_lazy])
-        > 0
-    ):
-        entity = await lazy_factory(cfg, path)
-    else:
-        if not callable(init):
-            raise ConfigError(f"Config initializer '{init_path}' is not callable")
-        entity = await as_future(init(**conf))
-
-    return entity
+    if any(isinstance(val, Lazy) and not val.as_lazy for val in cfg.values()):
+        return await lazy_factory(cfg, path)
+    return await as_future(init(**conf))
 
 
 @overload
@@ -444,23 +511,23 @@ async def load_chain(
     return chain
 
 
+def _contains_lazy(value: Any) -> bool:
+    if isinstance(value, str):
+        return LAZY_ITEM_RE.fullmatch(value) is not None
+    if isinstance(value, dict):
+        return any(_contains_lazy(child) for child in value.values())
+    if isinstance(value, list):
+        return any(_contains_lazy(child) for child in value)
+    return isinstance(value, Lazy) and not value.as_lazy
+
+
 def _lazy_filter(cfg: Any, path: str) -> bool:
     if not isinstance(cfg, dict):
         return False
-
-    def contains_lazy(value):
-        if isinstance(value, str):
-            return LAZY_ITEM_RE.fullmatch(value) is not None
-        if isinstance(value, dict):
-            return any(contains_lazy(child) for child in value.values())
-        if isinstance(value, list):
-            return any(contains_lazy(child) for child in value)
-        return isinstance(value, Lazy) and not value.as_lazy
-
     if cfg.get(AS_LAZY_KEY, False) or cfg.get(AS_FACTORY_KEY, False):
         return True
     if IMPORT_KEY in cfg:
-        return any(contains_lazy(value) for value in cfg.values())
+        return _contains_lazy(cfg)
     return any(
         isinstance(value, str) and LAZY_ITEM_RE.fullmatch(value) is not None
         for value in cfg.values()
@@ -488,13 +555,16 @@ class Lazy[T]:
     _as_factory = False
     _as_lazy = False
 
-    def __init__(self, cfg: NodeConfig, path: str):
+    def __init__(
+        self, cfg: NodeConfig, path: str, *, loader: _ConfigLoader = config_loader
+    ):
         cfg = dict(cfg)
         self._as_lazy = cfg.pop(AS_LAZY_KEY, False)
         self._as_factory = cfg.pop(AS_FACTORY_KEY, False)
 
         self.cfg = cfg
         self.path = path
+        self._loader = loader
         self._file_opener = get_file_opener()
         self._resources = AsyncExitStack()
 
@@ -531,7 +601,7 @@ class Lazy[T]:
         return _resolve_segments(variables, filter(None, path.split(".")), path)
 
     def _set_cached(self, value: T):
-        if get_scope() == ContextScope.action:
+        if not self._loader.core and get_scope() == ContextScope.action:
             ctx = get_context()
             if ctx is None:
                 raise ConfigError("Lazy action cache requires an application context")
@@ -541,7 +611,7 @@ class Lazy[T]:
             self._cached = value
 
     def _get_cached(self) -> T | object:
-        if get_scope() == ContextScope.action:
+        if not self._loader.core and get_scope() == ContextScope.action:
             ctx = get_context() or {}
             cache = ctx.get("_lazy_cache") or {}
             return cache.get(self.path, empty)
@@ -567,6 +637,8 @@ class Lazy[T]:
                 value = self._resolve_path(match.group(1), variables)
             if isinstance(value, Lazy) and not value.as_lazy:
                 return await value()
+            if self._loader.core and not _contains_lazy(value):
+                return value
             if isinstance(value, dict):
                 return {key: await resolve(child) for key, child in value.items()}
             if isinstance(value, list):
@@ -575,7 +647,7 @@ class Lazy[T]:
 
         kw = await resolve(kw)
         with using_file_opener(self._file_opener):
-            value = cast(T, await config_loader.get_node(kw, self.path))
+            value = cast(T, await self._loader.get_node(kw, self.path))
             if isgenerator(value):
                 generator = value
                 value = self._resources.enter_context(
@@ -606,9 +678,9 @@ class Lazy[T]:
 
 
 class LazyVar[T](Lazy[T]):
-    def __init__(self, var: str, path: str):
+    def __init__(self, var: str, path: str, *, loader: _ConfigLoader = config_loader):
         self._as_lazy = False
-
+        self._loader = loader
         self.var = var
         self.path = path
 

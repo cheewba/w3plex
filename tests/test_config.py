@@ -80,12 +80,42 @@ def test_chain_entity_factory_connects_once_and_removes_initializer(monkeypatch)
 def test_yaml_include_subset_retains_path_and_returns_mapping(tmp_path):
     included = tmp_path / "chains.yaml"
     included.write_text("ethereum:\n  chain_id: 1\npolygon:\n  chain_id: 137\n")
-    stream = io.StringIO("chains: !include\n  file: chains.yaml\n  items: [ethereum]\n")
+    stream = io.StringIO(
+        "chains: !include\n  file: chains.yaml\n  items: [ethereum, missing]\n"
+    )
     stream.name = str(tmp_path / "config.yaml")
     with pytest.warns(PendingDeprecationWarning, match="load will be removed"):
         loaded = yaml.load(stream, Loader=Loader)
     assert dict(loaded["chains"]) == {"ethereum": {"chain_id": 1}}
     assert loaded["chains"].__include_path__ == str(included)
+
+
+def test_runner_uses_framework_sections(tmp_path, monkeypatch):
+    events = []
+
+    async def connect(**kwargs):
+        events.append(("chain", kwargs["name"]))
+        return object()
+
+    monkeypatch.setattr(Chain, "connect", connect)
+    monkeypatch.setattr(
+        Runner, "init_loggers", lambda self, cfg, path: events.append((path, cfg))
+    )
+    monkeypatch.setattr(
+        Runner, "init_application", lambda self, cfg, path: events.append((path, cfg))
+    )
+
+    async def check():
+        runner = Runner()
+        try:
+            cfg = {"chains": {"test": {}}, "logging": [], "applications": {"app": {}}}
+            await runner.init(cfg, str(tmp_path / "config.yaml"))
+            assert runner.tree.get_collection("chains").test is runner.tree.chains.test
+        finally:
+            await runner.finalize()
+
+    asyncio.run(check())
+    assert events == [("chain", "test"), ("logging", []), ("applications.app", {})]
 
 
 def test_lazy_action_cache_keeps_falsy_values(monkeypatch):

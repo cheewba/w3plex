@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, TextIO, cast
 
 from ruamel import yaml
+from ruamel.yaml.nodes import Node
 
 from w3plex.config.yaml import Dumper, Loader
 
@@ -33,6 +34,8 @@ def load_config(
     opener: Opener,
     environment: Mapping[str, str],
     include_encoding: str | None = "utf-8",
+    strict_items: bool = False,
+    validate_source: Callable[[Path, Node], None] | None = None,
 ) -> dict[str, Any]:
     """Read trusted YAML without running configuration factories.
 
@@ -45,6 +48,9 @@ def load_config(
         environment: Variable names and text values used for expansion. Unknown names
             stay unchanged.
         include_encoding: Encoding for included files. None uses the system default.
+        strict_items: Reject missing keys in any !include selection.
+        validate_source: Inspect each composed document after environment expansion
+            and before YAML construction. Raise to reject the source.
 
     Returns:
         The config as a dictionary.
@@ -53,8 +59,15 @@ def load_config(
     env = dict(environment)
 
     class ExplicitLoader(Loader):
+        def construct_document(self, node):
+            if validate_source is not None:
+                validate_source(Path(node.start_mark.name), node)
+            return super().construct_document(node)
+
         def _load_yaml(self, filename):
             return read(filename, encoding=include_encoding)
+
+    ExplicitLoader.strict_items = strict_items
 
     # Loader.include calls self._load_yaml; recursive includes keep this loader.
     def read(target, *, encoding: str | None = "utf-8"):

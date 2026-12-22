@@ -4,6 +4,8 @@ import os
 from ruamel import yaml
 from ruamel.yaml import comments
 
+from ..exceptions import ConfigError
+
 
 # Check if a string starts with '0x' and has valid hexadecimal digits afterwards
 def is_hex(value):
@@ -30,6 +32,8 @@ class Include:
 
 class Loader(yaml.RoundTripLoader):
     """Custom loader that supports !include directive."""
+
+    strict_items = False
 
     def __init__(self, stream, *args, **kwargs):
         self._root = os.path.split(stream.name)[0]
@@ -63,35 +67,44 @@ class Loader(yaml.RoundTripLoader):
             stream.name = os.path.abspath(filename)
             return yaml.load(stream, Loader=Loader)
 
+    def construct_mapping(self, node, maptyp, deep=False):
+        super().construct_mapping(node, maptyp, deep=deep)
+        # A merge can move a reader out of its included document.
+        if "file" in maptyp:
+            if any(key.value == "file" for key, _ in node.value):
+                maptyp.__file_source__ = node.start_mark.name
+            else:
+                for _, merged in maptyp.merge:
+                    if "file" in merged:
+                        maptyp.__file_source__ = merged.__file_source__
+                        break
+
     def include(self, node):
+        parts = None
         if isinstance(node, yaml.ScalarNode):
-            # For a file include
-            filename = os.path.join(self._root, self.construct_scalar(node))
-            output = self._load_yaml(filename)
-            output.__include_path__ = os.path.abspath(filename)
-            return output
+            name = self.construct_scalar(node)
         elif isinstance(node, yaml.MappingNode):
-            # If specific parts of the file are to be included
-            # Here we are creating a new CommentsMap, which is compatible with ruamel's requirements
             mapping = comments.CommentedMap()
             self.construct_mapping(node, maptyp=mapping, deep=True)
-            filename = os.path.join(self._root, mapping.get("file"))
+            name = mapping["file"]
             parts = mapping.get("items")
-
-            full_content = self._load_yaml(filename)
-            if parts is not None:
-                # Assuming parts need to be returned as a dict
-                output = comments.CommentedMap(
-                    {part: full_content[part] for part in parts if part in full_content}
-                )
-                output.__include_path__ = os.path.abspath(filename)
-                return output
-            else:
-                # If no specific parts are specified, return the full content
-                full_content.__include_path__ = os.path.abspath(filename)
-                return full_content
         else:
             raise TypeError("Unrecognized node type in !include directive")
+
+        filename = os.path.join(self._root, name)
+        content = self._load_yaml(filename)
+        if parts is not None:
+            selected = comments.CommentedMap()
+            for part in parts:
+                if part in content:
+                    selected[part] = content[part]
+                elif self.strict_items:
+                    raise ConfigError(f"{filename}: missing include item {part!r}")
+            if "file" in selected:
+                selected.__file_source__ = content.__file_source__
+            content = selected
+        content.__include_path__ = os.path.abspath(filename)
+        return content
 
     # Custom constructor for values that start with "0x"
     def hex_string_constructor(self, node):
